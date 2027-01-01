@@ -31,13 +31,18 @@ function makeProject(name) {
   return project
 }
 
+function makeDeepProject(name) {
+  const project = resolve(makeProject(name), 'w/'.repeat(12))
+  mkdirSync(project, { recursive: true })
+  return project
+}
+
 function addIndex(project) {
   mkdirSync(join(project, '.codegraph'), { recursive: true })
   writeFileSync(join(project, '.codegraph', 'codegraph.db'), 'test-index')
 }
 
-function createWorkspace(aliases = Array.from({ length: 8 }, (_, i) => `member-${i}`)) {
-  const workspace = makeProject('workspace')
+function createWorkspace(aliases = Array.from({ length: 8 }, (_, i) => `member-${i}`), workspace = makeProject('workspace')) {
   const realRoot = resolve(workspace, 'real')
   mkdirSync(realRoot, { recursive: true })
   for (const [i, alias] of aliases.entries()) {
@@ -50,7 +55,7 @@ function createWorkspace(aliases = Array.from({ length: 8 }, (_, i) => `member-$
   return workspace
 }
 
-function createHarness({ autoOutput } = {}) {
+function createHarness({ autoOutput, frontload = true } = {}) {
   const calls = []
   const tools = []
   const listeners = new Map()
@@ -101,18 +106,39 @@ function createHarness({ autoOutput } = {}) {
       return name === 'subprocess' ? subprocess : undefined
     }
   }
-  plugin.apply(ctx, { surface: 'full', guideSearch: false, frontload: true })
+  const config = { surface: 'full', guideSearch: false }
+  if (frontload !== undefined) config.frontload = frontload
+  plugin.apply(ctx, config)
   return {
     calls,
     tools,
     execute(name, args, agent, signal = new AbortController().signal) {
       return tools.find(tool => tool.name === `codegraph_${name}`).execute(args, { agent, signal })
     },
-    inserted: listeners.get('agent/inbox/inserted')?.[0],
+    inserted(payload) {
+      for (const handler of listeners.get('agent/inbox/inserted') || []) handler(payload)
+    },
     emit(event, payload) {
       for (const handler of listeners.get(event) || []) handler(payload)
     }
   }
+}
+
+function assertDiscoveryMessage(injected, missingMembers) {
+  const messages = injected.filter(message =>
+    message.source?.kind !== 'user' &&
+     message.content?.some(part => part.type === 'text' && part.text.includes('<codegraph_discovery'))
+  )
+  assert.equal(messages.length, 1, 'one non-user discovery context message is injected')
+  const text = messages[0].content.find(part => part.type === 'text').text
+  for (const member of missingMembers) assert.ok(text.includes(member), `discovery names ${member}`)
+  return text
+}
+
+function frontloadMessages(injected) {
+  return injected.filter(message => message.content?.some(part =>
+    part.type === 'text' && part.text.includes('codegraph_context')
+  ))
 }
 
 function makeAgent(cwd, id = `agent-${++sequence}`) {
@@ -167,7 +193,7 @@ test('frontload retries after unindexed and failed or empty results, but dedupli
   assert.equal(harness.calls.length, 1, 'the same text can retry after indexing')
   harness.calls[0].finish({ stdout: usefulResult() })
   await settle()
-  assert.equal(injected.length, 1, 'a useful result is injected')
+  assert.equal(frontloadMessages(injected).length, 1, 'a useful result is injected')
 
   await submit(harness, agent, text)
   assert.equal(harness.calls.length, 1, 'a successful prompt is deduplicated')
@@ -481,6 +507,46 @@ test('frontload drops stale slow results after replacement, disposal, or directo
   assertSignals(harness.calls)
 })
 
+test('default plugin discovers missing indexes, deduplicates, and refreshes on workspace state changes', async () => {
+  const workspace = createWorkspace(['indexed'], makeDeepProject('discovery-workspace'))
+  const harness = createHarness({ frontload: false })
+  const { agent, injected } = makeAgent(workspace, 'discovery-agent')
+
+  await submit(harness, agent, 'hello')
+  assert.equal(injected.length, 0, 'an indexed-only workspace does not receive a discovery hint')
+  assert.equal(harness.calls.length, 0, 'discovery never invokes the codegraph CLI')
+
+  const missing = resolve(workspace, 'real', 'missing-repo')
+  mkdirSync(missing, { recursive: true })
+  symlinkSync(missing, join(workspace, 'missing'), process.platform === 'win32' ? 'junction' : 'dir')
+  await submit(harness, agent, 'first message')
+  const text = assertDiscoveryMessage(injected, ['missing'])
+  assert.equal(harness.calls.length, 0, 'read-only discovery does not invoke codegraph init/index/sync')
+
+  await submit(harness, agent, 'repeat message')
+  assert.equal(injected.length, 1, 'same agent, cwd, and missing-index state is deduplicated')
+
+  addIndex(missing)
+  await submit(harness, agent, 'now indexed')
+  assert.equal(injected.length, 1, 'an indexed workspace member is not reported as missing')
+
+  rmSync(join(missing, '.codegraph', 'codegraph.db'))
+  await submit(harness, agent, 'index removed')
+  assert.equal(injected.length, 2, 'an index-state change permits a fresh discovery hint')
+  assertDiscoveryMessage(injected.slice(1), ['missing'])
+  assert.match(text, /missing/)
+})
+
+test('default plugin detects a missing index in the current cwd', async () => {
+  const project = makeDeepProject('discovery-cwd')
+  const harness = createHarness({ frontload: false })
+  const { agent, injected } = makeAgent(project, 'discovery-cwd-agent')
+  await submit(harness, agent, 'hello')
+  const text = assertDiscoveryMessage(injected, [basename(project)])
+  assert.equal(harness.calls.length, 0, 'discovery is filesystem-only')
+  assert.match(text, /\.codegraph/)
+})
+
 test('only structural questions trigger automatic exploration', async () => {
   const project = makeProject('gate')
   addIndex(project)
@@ -557,12 +623,12 @@ test('a changed member or a newly indexed member refreshes the whole workspace',
   await repeat()
   rmSync(db)
   await repeat()
-  assert.equal(injected.length, 3)
-  assert.doesNotMatch(injected.at(-1).content[0].text, /## member-1/)
+  assert.equal(frontloadMessages(injected).length, 3)
+  assert.doesNotMatch(frontloadMessages(injected).at(-1).content[0].text, /## member-1/)
   addIndex(join(workspace, 'member-1'))
   await repeat()
-  assert.equal(injected.length, 4)
-  assert.match(injected.at(-1).content[0].text, /## member-1/)
+  assert.equal(frontloadMessages(injected).length, 4)
+  assert.match(frontloadMessages(injected).at(-1).content[0].text, /## member-1/)
 })
 
 test('multi-repo tools propagate cancellation during a member call instead of probing another', async () => {

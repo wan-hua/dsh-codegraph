@@ -611,8 +611,8 @@ async function waitForSteer(steered, ms) {
 }
 
 console.log('\n=== 18) frontload listener registered when explicitly enabled ===')
-if (frontloadHandlers.length === 1) ok('one agent/inbox/inserted listener registered')
-else bad('expected exactly 1 frontload listener', `got ${frontloadHandlers.length}`)
+if (frontloadHandlers.length >= 2) ok('inbox listeners include discovery and explicit frontload')
+else bad('expected discovery plus frontload inbox listeners', `got ${frontloadHandlers.length}`)
 
 console.log('\n=== 19) frontload: structural zh prompt on indexed project → steered context ===')
 let frontloadedAgent
@@ -689,7 +689,8 @@ console.log('\n=== 21) frontload: unindexed project → silent no-op ===')
   const { agent, message, steered } = makeAgent(fixture.path, 'multiply 的调用流程是怎样的？', 'fl-3')
   for (const h of frontloadHandlers) h.handler({ agent, message })
   const fired = await waitForSteer(steered, 8000)
-  if (!fired) ok('no injection when no .codegraph/ index is reachable')
+  const frontloaded = steered.some((m) => m.content?.some((b) => b.type === 'text' && b.text.includes('<codegraph_context')))
+  if (!frontloaded) ok('unindexed project does not front-load', fired ? 'discovery notice only' : undefined)
   else bad('unindexed project should not front-load')
 }
 
@@ -716,11 +717,13 @@ console.log('\n=== 23) config: frontload:false registers no listener ===')
     get(n) { return n === 'subprocess' ? subprocessService : n === 'shell' ? shellService : undefined }
   }
   plugin.apply(ctx3)
-  assert.equal(listeners3.some(l => l.event === 'agent/inbox/inserted'), false)
-  ok('default Core does not start automatic queries')
+  const defaultInboxListeners = listeners3.filter((l) => l.event === 'agent/inbox/inserted').length
+  assert.equal(defaultInboxListeners, 1)
+  ok('default Core registers read-only discovery without automatic queries')
   plugin.apply(ctx3, { frontload: false })
-  if (!listeners3.some((l) => l.event === 'agent/inbox/inserted')) ok('frontload:false skips the inbox listener')
-  else bad('frontload:false must NOT register the inbox listener')
+  const disabledInboxListeners = listeners3.filter((l) => l.event === 'agent/inbox/inserted').length
+  if (disabledInboxListeners === defaultInboxListeners + 1) ok('frontload:false adds no frontload listener')
+  else bad('frontload:false must add discovery only', `got ${disabledInboxListeners - defaultInboxListeners} listener(s)`)
 }
 
 console.log('\n=== 24) no executor mounted: apply must NOT throw (lazy resolution), execute errors with hint ===')

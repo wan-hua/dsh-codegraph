@@ -118,7 +118,11 @@ export function mount(mode, install = apply, onSpawn) {
       }
     }
     const injected = agent.context || ''
-    let text = injected
+    // Discovery is an informational notice, not source evidence. Keep it out
+    // of the frontload metric and let the offline file fallback answer the
+    // unindexed sample as it did before discovery was added.
+    const frontloaded = injected.includes('<codegraph_context')
+    let text = frontloaded ? injected : ''
     if (fallback && !text && sample.term) {
       // Index availability is fixed at setup. CLI status can walk out of an unindexed fixture.
       text = mode === 'files' || sample.cwd === 'unindexed'
@@ -128,7 +132,7 @@ export function mount(mode, install = apply, onSpawn) {
     for (const call of calls) {
       if ((await call).exitCode !== 0) throw new Error(`CLI failed: ${mode}/${sample.id}`)
     }
-    return { text, autoCalls, cliCalls: calls.length, injectedChars: injected.length }
+    return { text, autoCalls, cliCalls: calls.length, injectedChars: frontloaded ? injected.length : 0 }
   }
 }
 

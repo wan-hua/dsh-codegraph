@@ -116,6 +116,18 @@ grep / glob / read**：
 **从 1.5.0 起默认关闭自动查询**。默认仍注册 Core 工具并提供检索指引。要在用户提问时预取源码，
 请在组合层显式设置 `frontload: true`。已有的显式配置继续生效。
 
+### 未索引项目自动发现
+
+插件会在真实用户消息进入下一轮时，对当前会话目录做一次**只读**检查：
+
+- 单项目没有 `.codegraph/codegraph.db` 时，注入一条“项目未建立索引”的上下文提示；
+- symlink 聚合工作区会列出未索引成员，并标出成员路径；
+- 同一 agent、目录和索引状态只提示一次；新增成员或索引状态变化后可再次提示；
+- **不会自动运行 `init`、`index` 或 `sync`**，提示会要求模型先向用户确认；
+- 已索引项目、远程执行主机和所有失败路径均保持静默，不阻塞用户 prompt。
+
+这项发现与 `frontload` 无关，默认开启；`frontload` 仍只控制结构化源码预取。
+
 - 插件只处理 `agent/inbox/inserted` 中进入 next-turn 的真实用户输入。
 - “谁调用了这个函数？”、“who calls …”等明确的调用、重构问题直接探索。较宽泛的 “how does”、
   “trace”、“流程”等还要包含类似 `fetchQuote`、`price_route`、文件名或反引号标记的代码线索。
@@ -153,7 +165,7 @@ grep / glob / read**：
 ## 使用流程
 
 1. 在项目目录开一个新的 DSH 会话（cwd = 项目根）。
-2. 先运行 `codegraph_status`。若未初始化，先询问用户是否同意创建索引；获准后再运行 `codegraph_init`，否则使用 DSH 内置文件工具。
+2. 插件会自动提示未索引项目；若未初始化，先询问用户是否同意创建索引；获准后再运行 `codegraph_init`，否则使用 DSH 内置文件工具。也可以手动运行 `codegraph_status` 查看完整状态。
 3. 之后用 `codegraph_explore` 查代码（一次调用返回相关符号源码 + 调用链）；
    `surface: 'full'` 下还可用 `codegraph_query` / `codegraph_node` /
    `codegraph_callers` / `codegraph_callees` / `codegraph_impact` 做更细的查询。
